@@ -1,7 +1,6 @@
 const express = require("express");
 const mongoose = require("mongoose");
 const Groq = require("groq-sdk");
-const path = require("path");
 
 const router = express.Router();
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
@@ -55,11 +54,6 @@ const subjectModel = (s) => {
   if (mongoose.modelNames().includes(s)) return mongoose.model(s);
   return mongoose.model(s, RecordSchema, s);
 };
-
-// ── Public HTML ───────────────────────────────────────────────────────────────
-router.get("/public", (req, res) => {
-  res.sendFile(path.join(__dirname, "public", "public.html"));
-});
 
 // ── All subjects with question counts ─────────────────────────────────────────
 router.get("/api/public/subjects", async (req, res) => {
