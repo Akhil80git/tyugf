@@ -5,7 +5,6 @@ const Groq = require("groq-sdk");
 const router = express.Router();
 const groq = new Groq({ apiKey: process.env.GROQ_API_KEY });
 
-// Analytics logHit — lazy require to avoid circular deps
 function logHit(data) {
   try { require("./analytics").logHit(data); } catch(e) {}
 }
@@ -39,7 +38,7 @@ async function getAllSubjects() {
   return result;
 }
 
-// ── Normalize helper — invisible chars + whitespace + trim ───────────────────
+// ── Normalize helper ──────────────────────────────────────────────────────────
 const norm = s => (s || '').replace(/[\u00a0\u200b\u200c\u200d\ufeff]/g, ' ').replace(/\s+/g, ' ').trim();
 
 // ── Record schema ─────────────────────────────────────────────────────────────
@@ -79,30 +78,33 @@ router.get("/api/public/topics/:subject", async (req, res) => {
 });
 
 // ── Quiz questions — POST ─────────────────────────────────────────────────────
+// ✅ CHANGE: count ki koi hard limit nahi — 9999 bhejo toh saare questions milenge
+// Yeh offline bank download ke liye zaroori hai
 router.post("/api/public/quiz/:subject", async (req, res) => {
   try {
     const { subject } = req.params;
     const { count = 100, topics = null, exclude = [], section = null } = req.body;
+
+    // ✅ CHANGE: count ko as-is use karo — koi Math.min nahi
+    const requestedCount = parseInt(count) || 100;
     const filterTopics = topics?.length ? topics : null;
     const excludeSet = new Set(exclude);
 
     let allQ = [];
     let allQWithExcluded = [];
 
-    // ── FIX: normalize answer + options when fetching ──────────────────────
     const fetchFrom = async (key) => {
       let query = subjectModel(key).find();
       if (filterTopics) query = subjectModel(key).find({ topic: { $in: filterTopics } });
       const records = await query.lean();
       records.forEach(r => r.data.forEach(q => {
-        // FIX: answer letter (A/B/C/D) → full option text convert karo
         const OPTS_MAP = ['A','B','C','D','E'];
         const normOpts = (q.options || []).map(norm);
         const answerLetter = (q.answer || '').trim().toUpperCase();
         const ansIdx = OPTS_MAP.indexOf(answerLetter);
         const resolvedAnswer = (ansIdx >= 0 && normOpts[ansIdx])
-          ? normOpts[ansIdx]          // letter → full text
-          : norm(q.answer);           // already full text, just normalize
+          ? normOpts[ansIdx]
+          : norm(q.answer);
         const item = {
           ...q,
           subject: key,
@@ -140,17 +142,27 @@ router.post("/api/public/quiz/:subject", async (req, res) => {
     }
 
     if (allQ.length === 0) {
-      return res.json({ questions: shuffle(allQWithExcluded).slice(0, count), message: "all_done" });
+      // ✅ CHANGE: bank download ke liye shuffle mat karo (count 9999 hai toh as-is do)
+      const finalQ = requestedCount >= 9000
+        ? allQWithExcluded
+        : shuffle(allQWithExcluded).slice(0, requestedCount);
+      return res.json({ questions: finalQ, message: "all_done" });
     }
 
-    if (allQ.length < count) {
+    if (allQ.length < requestedCount) {
       const newQSet = new Set(allQ.map(q => q.question));
       const extras = shuffle(allQWithExcluded.filter(q => !newQSet.has(q.question)));
-      const needed = count - allQ.length;
+      const needed = requestedCount - allQ.length;
       allQ = [...allQ, ...extras.slice(0, needed)];
     }
 
-    res.json({ questions: shuffle(allQ).slice(0, count), message: "ok" });
+    // ✅ CHANGE: bank download ke liye (count >= 9000) shuffle nahi — as-is bhejo
+    // Normal quiz ke liye shuffle + slice karo
+    if (requestedCount >= 9000) {
+      res.json({ questions: allQ, message: "ok" });
+    } else {
+      res.json({ questions: shuffle(allQ).slice(0, requestedCount), message: "ok" });
+    }
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
@@ -162,7 +174,6 @@ router.get("/api/public/quiz/:subject", async (req, res) => {
     const filterTopics = req.query.topics ? req.query.topics.split("|||") : null;
     let allQ = [];
 
-    // ── FIX: normalize answer + options when fetching ──────────────────────
     const fetchFrom = async (key) => {
       let query = subjectModel(key).find();
       if (filterTopics) query = subjectModel(key).find({ topic: { $in: filterTopics } });
@@ -202,23 +213,17 @@ router.get("/api/public/quiz/:subject", async (req, res) => {
   } catch (e) { res.status(500).json({ error: e.message }); }
 });
 
-// ── Short AI explanation ──────────────────────────────────────────────────────
-// ── Detect if question needs Tavily (recent/latest content) ─────────────────
+// ── Tavily helper ─────────────────────────────────────────────────────────────
 function needsTavily(question, section) {
   if (section === 'Reasoning' || section === 'Quantitative Aptitude' || section === 'English') {
     return false;
   }
   const q = (question || '').toLowerCase();
-  // Year 2024+ present → always Tavily
   if (/202[4-9]/.test(q)) return true;
-  // Recent keywords Hindi/English
   if (/हाल ही में|हालिया|ताज़ा|नवीनतम/.test(q)) return true;
   if (/\brecently appointed\b|\blatest appointment\b/.test(q)) return true;
-  // Appointments/elections ONLY with recent year
   if (/appointed|elected|नियुक्त|निर्वाचित/.test(q) && /202[3-9]/.test(q)) return true;
-  // Sports events ONLY with recent year
   if (/championship|tournament|world cup|olympics|asian games/.test(q) && /202[3-9]/.test(q)) return true;
-  // Space missions (recent by nature)
   if (/\bnglv\b|gaganyaan|chandrayaan-3|aditya-l1/.test(q)) return true;
   return false;
 }
@@ -246,7 +251,7 @@ async function tavilySearch(query) {
   }
 }
 
-// ── Short explain — smart: Tavily for recent, Groq only for static ────────────
+// ── Short explain ─────────────────────────────────────────────────────────────
 router.post("/api/public/short-explain", async (req, res) => {
   try {
     const { question, answer, section } = req.body;
@@ -254,7 +259,6 @@ router.post("/api/public/short-explain", async (req, res) => {
     let usedTavily = false;
 
     if (needsTavily(question, section)) {
-      // Search for recent context
       context = await tavilySearch(question.slice(0, 200));
       usedTavily = !!context;
     }
@@ -274,7 +278,6 @@ Search context:\n${context}`
       max_tokens: 120,
     });
     const tokens = completion.usage?.total_tokens || 0;
-    // Log this hit
     logHit({ type: usedTavily ? "tavily" : "groq", endpoint: "short-explain", question, section, tokens, tavilyHit: usedTavily, groqHit: true });
     res.json({ text: completion.choices[0].message.content, usedTavily, tokens });
   } catch (e) { res.status(500).json({ error: "Failed" }); }
@@ -286,7 +289,6 @@ router.post("/api/public/chat", async (req, res) => {
     const { messages, questionContext } = req.body;
     let tavilyCtx = '';
 
-    // If question context exists and needs Tavily, fetch context
     if (questionContext && needsTavily(questionContext.question, questionContext.section)) {
       tavilyCtx = await tavilySearch(questionContext.question.slice(0, 200));
     }
